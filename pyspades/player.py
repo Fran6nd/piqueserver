@@ -1265,6 +1265,30 @@ class ServerConnection(BaseConnection):
         msg.value = reason[:MAX_CHAT_SIZE]
         self.send_contained(msg)
 
+    def send_player_properties(self) -> bool:
+        """Send this client an authoritative Player Properties packet about itself.
+
+        Stats such as magazine/reserve ammo, blocks and grenades are private
+        per-player in AoS, so this helper only ever sends a player their own
+        properties. Returns False if the client did not negotiate the
+        extension or is not in a state where stats are meaningful.
+        """
+        if EXTENSION_PLAYERPROPERTIES not in self.proto_extensions:
+            return False
+        if self.player_id is None or self.weapon_object is None:
+            return False
+        packet = loaders.PacketPlayerProperties()
+        packet.sub_id = PLAYERPROPERTIES_SUB_QUERY
+        packet.player_id = self.player_id
+        packet.hp = max(0, self.hp or 0)
+        packet.blocks = max(0, self.blocks)
+        packet.grenades = max(0, self.grenades)
+        packet.magazine_ammo = self.weapon_object.current_ammo
+        packet.reserve_ammo = self.weapon_object.current_stock
+        packet.score = max(0, self.kills)
+        self.send_contained(packet)
+        return True
+
     def send_chat(self, value: str, global_message: bool = False, custom_type: int = CHAT_ALL) -> None:
         if self.deaf:
             return
