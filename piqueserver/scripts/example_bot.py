@@ -25,8 +25,6 @@ Options
 .. code-block:: toml
 
    [guardbot]
-   # Weapon for both guards: 0 = rifle, 1 = smg, 2 = shotgun
-   weapon = 0
    # Distance (blocks) at which the bot starts shooting
    shoot_range = 24
    # Distance (blocks) at which the bot throws a grenade
@@ -36,6 +34,7 @@ Options
 """
 
 import math
+import random
 from abc import ABC, abstractmethod
 
 from piqueserver.bot import Bot, BotManagerMixin
@@ -50,11 +49,8 @@ from pyspades.constants import RIFLE_WEAPON, SMG_WEAPON, SHOTGUN_WEAPON, SPADE_D
 # ---------------------------------------------------------------------------
 
 _section = config.section('guardbot')
-_weapon_opt = _section.option('weapon', default=0)
 _shoot_range_opt = _section.option('shoot_range', default=24)
 _grenade_range_opt = _section.option('grenade_range', default=12)
-
-_WEAPONS = {0: RIFLE_WEAPON, 1: SMG_WEAPON, 2: SHOTGUN_WEAPON}
 
 
 # ---------------------------------------------------------------------------
@@ -138,7 +134,7 @@ class PursueState(GuardState):
 class EngageState(GuardState):
     """Visible enemy in shoot range — stand, aim, and fire."""
 
-    def think(self, bot: 'GuardBot', _dt: float) -> GuardState:
+    def think(self, bot: 'GuardBot', dt: float) -> GuardState:
         visible = [e for e in bot.get_enemies() if bot.can_see(e)]
         if not visible:
             return RoamState()
@@ -148,7 +144,11 @@ class EngageState(GuardState):
         if dist > bot.shoot_range:
             return PursueState()
 
-        bot.look_toward(target)
+        # Slew the aim toward the target instead of snapping.  This lets the
+        # recoil applied by shoot_at() bleed off over several ticks — like a
+        # human pulling the mouse back down — rather than being instantly
+        # overwritten by a snap-to-target call.
+        on_target = bot._aim_at(target, dt)
         bot.set_walk()
 
         if dist <= bot.grenade_range and bot._grenade_cooldown <= 0:
@@ -156,7 +156,10 @@ class EngageState(GuardState):
             if bot.throw_grenade(fuse=2.5, velocity=vel) is not None:
                 bot._grenade_cooldown = 5.0
 
-        if bot._shoot_cooldown <= 0:
+        # Only fire once the aim has caught up with the target — keeping the
+        # shot from leaving the barrel while the gun is still climbing from
+        # the previous recoil kick.
+        if on_target and bot._shoot_cooldown <= 0:
             bot.shoot_at(target)
             bot._shoot_cooldown = bot.connection.weapon_object.delay
 
@@ -203,6 +206,20 @@ class GuardBot(Bot):
 
     # How often to force-resend InputData so clients never miss the walk state
     _INPUT_REFRESH_INTERVAL: float = 1.0
+
+    # Maximum angular aim speed in radians/second.  Limits how fast the bot
+    # can rotate its orientation toward a target, so the recoil applied by
+    # shoot_at() takes wall-time to bleed off — a human-like recovery.
+    # 0.8 rad/s ≈ 46°/s.  At this rate the per-shot recovery times are:
+    #   rifle   pitch 0.05  rad → 63 ms (vs 500 ms fire delay)
+    #   smg     pitch 0.0125 rad → 16 ms (vs 110 ms fire delay)
+    #   shotgun pitch 0.10  rad → 125 ms (vs 1000 ms fire delay)
+    _AIM_SLEW_RATE: float = 0.8
+
+    # Angular distance (radians) under which the aim is considered "on
+    # target" and the bot is allowed to fire.  Roughly 0.5° — tight enough
+    # that the bot still has to wait out the bulk of the recoil arc.
+    _AIM_ON_TARGET: float = 0.009
 
     shoot_range: float
     grenade_range: float
@@ -454,6 +471,58 @@ class GuardBot(Bot):
             and p.world_object is not None
         ]
 
+    def _aim_at(self, target, dt: float) -> bool:
+        """
+        Rotate the bot's orientation toward ``target`` at ``_AIM_SLEW_RATE``
+        radians per second.  Returns ``True`` once the aim is within
+        ``_AIM_ON_TARGET`` radians of the target direction.
+
+        Uses spherical linear interpolation so the orientation stays a unit
+        vector and the angular speed is constant regardless of the angle
+        between the current and target direction.  Replacing ``look_toward``
+        (which snaps instantly) is what gives the recoil from ``shoot_at``
+        time to be visible: the orientation kicks up, then this method
+        slews it back over several ticks.
+        """
+        wo = self.connection.world_object
+        if wo is None or target.world_object is None:
+            return False
+
+        bx, by, bz = wo.position.get()
+        tx, ty, tz = target.world_object.position.get()
+        dx, dy, dz = tx - bx, ty - by, tz - bz
+        length = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if length < 0.001:
+            return True
+        target_dir = (dx / length, dy / length, dz / length)
+
+        ox, oy, oz = wo.orientation.get()
+        dot = ox * target_dir[0] + oy * target_dir[1] + oz * target_dir[2]
+        dot = max(-1.0, min(1.0, dot))
+        angle = math.acos(dot)
+
+        max_step = self._AIM_SLEW_RATE * dt
+        if angle <= max_step or angle <= self._AIM_ON_TARGET:
+            wo.set_orientation(*target_dir)
+            return True
+
+        # Slerp toward target_dir by max_step radians.
+        t = max_step / angle
+        sin_a = math.sin(angle)
+        if sin_a < 1e-6:
+            wo.set_orientation(*target_dir)
+            return True
+        a = math.sin((1.0 - t) * angle) / sin_a
+        b = math.sin(t * angle) / sin_a
+        nx = ox * a + target_dir[0] * b
+        ny = oy * a + target_dir[1] * b
+        nz = oz * a + target_dir[2] * b
+        n = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if n < 1e-6:
+            return False
+        wo.set_orientation(nx / n, ny / n, nz / n)
+        return False
+
     def _grenade_velocity_toward(self, target) -> tuple:
         """Compute a modest throw velocity aimed at the target."""
         p1 = self.position
@@ -494,13 +563,17 @@ def apply_script(protocol, connection, config):
             return super().on_player_connect(player)
 
         def _spawn_guards(self):
-            weapon = _WEAPONS.get(_weapon_opt.get(), RIFLE_WEAPON)
+            choices = (RIFLE_WEAPON, SMG_WEAPON, SHOTGUN_WEAPON)
             for i in range(5):
                 self.add_bot(
-                    GuardBot.create(self, f'Guard-Blue-{i}', self.team_1, weapon)
+                    GuardBot.create(
+                        self, f'Guard-Blue-{i}', self.team_1, random.choice(choices)
+                    )
                 )
                 self.add_bot(
-                    GuardBot.create(self, f'Guard-Green-{i}', self.team_2, weapon)
+                    GuardBot.create(
+                        self, f'Guard-Green-{i}', self.team_2, random.choice(choices)
+                    )
                 )
 
     return GuardBotProtocol, connection
