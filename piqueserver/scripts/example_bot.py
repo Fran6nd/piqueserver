@@ -42,7 +42,20 @@ from piqueserver.commands import command
 from piqueserver.config import config
 
 from pyspades import contained as loaders
-from pyspades.constants import RIFLE_WEAPON, SMG_WEAPON, SHOTGUN_WEAPON, SPADE_DESTROY
+from pyspades.constants import (
+    HEAD,
+    LEGS,
+    RIFLE_WEAPON,
+    SHOTGUN_WEAPON,
+    SMG_WEAPON,
+    SPADE_DESTROY,
+    TORSO,
+)
+
+# Vertical offsets must match the values used by Bot.aim_at so the
+# on-target gate aims at the same point the bot's orientation is
+# converging to.
+_BODY_PART_Z = {HEAD: 0.0, TORSO: 0.9, LEGS: 1.8}
 
 # ---------------------------------------------------------------------------
 # Config
@@ -94,7 +107,7 @@ class RoamState(GuardState):
     """No visible enemies — sprint toward the enemy tent."""
 
     def think(self, bot: 'GuardBot', dt: float) -> GuardState:
-        visible = [e for e in bot.get_enemies() if bot.can_see(e)]
+        visible = bot.get_enemies_visible()
         if visible:
             target = bot.closest(visible)
             dist = bot.distance_to(target)
@@ -117,7 +130,7 @@ class PursueState(GuardState):
     """Visible enemy out of shoot range — close the distance."""
 
     def think(self, bot: 'GuardBot', dt: float) -> GuardState:
-        visible = [e for e in bot.get_enemies() if bot.can_see(e)]
+        visible = bot.get_enemies_visible()
         if not visible:
             return RoamState()
 
@@ -135,7 +148,7 @@ class EngageState(GuardState):
     """Visible enemy in shoot range — stand, aim, and fire."""
 
     def think(self, bot: 'GuardBot', dt: float) -> GuardState:
-        visible = [e for e in bot.get_enemies() if bot.can_see(e)]
+        visible = bot.get_enemies_visible()
         if not visible:
             return RoamState()
 
@@ -144,11 +157,11 @@ class EngageState(GuardState):
         if dist > bot.shoot_range:
             return PursueState()
 
-        # Slew the aim toward the target instead of snapping.  This lets the
-        # recoil applied by shoot_at() bleed off over several ticks — like a
-        # human pulling the mouse back down — rather than being instantly
-        # overwritten by a snap-to-target call.
-        on_target = bot._aim_at(target, dt)
+        # Smoothly slew the aim toward the target instead of snapping.  Lets
+        # the recoil applied by shoot_at() bleed off over several ticks — a
+        # human-style pull-back — rather than being instantly overwritten.
+        bot.aim_at(dt, bot._AIM_REACTIVITY, target)
+        on_target = bot._is_aim_on(target)
         bot.set_walk()
 
         if dist <= bot.grenade_range and bot._grenade_cooldown <= 0:
@@ -207,14 +220,12 @@ class GuardBot(Bot):
     # How often to force-resend InputData so clients never miss the walk state
     _INPUT_REFRESH_INTERVAL: float = 1.0
 
-    # Maximum angular aim speed in radians/second.  Limits how fast the bot
-    # can rotate its orientation toward a target, so the recoil applied by
-    # shoot_at() takes wall-time to bleed off — a human-like recovery.
-    # 0.8 rad/s ≈ 46°/s.  At this rate the per-shot recovery times are:
-    #   rifle   pitch 0.05  rad → 63 ms (vs 500 ms fire delay)
-    #   smg     pitch 0.0125 rad → 16 ms (vs 110 ms fire delay)
-    #   shotgun pitch 0.10  rad → 125 ms (vs 1000 ms fire delay)
-    _AIM_SLEW_RATE: float = 0.8
+    # Aim reactivity (1/s) passed to Bot.aim_at — half-life ≈ ln(2)/r.
+    # At 20/s the half-life is ~35 ms, so a 0.10 rad shotgun pitch kick
+    # bleeds back under the on-target threshold in roughly 120 ms while a
+    # 0.05 rad rifle kick recovers in ~60 ms.  Smooth enough that the
+    # recoil arc is visible without leaving the bot helpless between shots.
+    _AIM_REACTIVITY: float = 20.0
 
     # Angular distance (radians) under which the aim is considered "on
     # target" and the bot is allowed to fire.  Roughly 0.5° — tight enough
@@ -458,70 +469,36 @@ class GuardBot(Bot):
     # Helpers
     # ------------------------------------------------------------------
 
-    def get_enemies(self) -> list:
-        """Return all living enemy players, including enemy bots."""
-        conn = self.connection
-        if conn.team is None or conn.team.spectator:
-            return []
-        return [
-            p for p in self.protocol.players.values()
-            if p.team is not conn.team
-            and not p.team.spectator
-            and p.hp
-            and p.world_object is not None
-        ]
-
-    def _aim_at(self, target, dt: float) -> bool:
+    def _is_aim_on(self, target) -> bool:
         """
-        Rotate the bot's orientation toward ``target`` at ``_AIM_SLEW_RATE``
-        radians per second.  Returns ``True`` once the aim is within
-        ``_AIM_ON_TARGET`` radians of the target direction.
+        True when the orientation is within ``_AIM_ON_TARGET`` radians of
+        the body part ``aim_at`` is converging to.  Used to gate
+        ``shoot_at`` so the bot only fires once the recoil arc has bled
+        off and the aim has caught up with the target.
 
-        Uses spherical linear interpolation so the orientation stays a unit
-        vector and the angular speed is constant regardless of the angle
-        between the current and target direction.  Replacing ``look_toward``
-        (which snaps instantly) is what gives the recoil from ``shoot_at``
-        time to be visible: the orientation kicks up, then this method
-        slews it back over several ticks.
+        ``Bot.aim_at`` picks the highest-damage visible part (head, then
+        torso, then legs) — this gate must point at the same part or the
+        dot-product threshold will never be reached when, e.g., only the
+        head is exposed over cover and the aim is converging to head.
         """
         wo = self.connection.world_object
         if wo is None or target.world_object is None:
             return False
+        visible = self.visible_body_parts(target)
+        if not visible:
+            return False
+        part = visible[0]
 
         bx, by, bz = wo.position.get()
         tx, ty, tz = target.world_object.position.get()
+        tz += _BODY_PART_Z[part]
         dx, dy, dz = tx - bx, ty - by, tz - bz
         length = math.sqrt(dx * dx + dy * dy + dz * dz)
         if length < 0.001:
             return True
-        target_dir = (dx / length, dy / length, dz / length)
-
         ox, oy, oz = wo.orientation.get()
-        dot = ox * target_dir[0] + oy * target_dir[1] + oz * target_dir[2]
-        dot = max(-1.0, min(1.0, dot))
-        angle = math.acos(dot)
-
-        max_step = self._AIM_SLEW_RATE * dt
-        if angle <= max_step or angle <= self._AIM_ON_TARGET:
-            wo.set_orientation(*target_dir)
-            return True
-
-        # Slerp toward target_dir by max_step radians.
-        t = max_step / angle
-        sin_a = math.sin(angle)
-        if sin_a < 1e-6:
-            wo.set_orientation(*target_dir)
-            return True
-        a = math.sin((1.0 - t) * angle) / sin_a
-        b = math.sin(t * angle) / sin_a
-        nx = ox * a + target_dir[0] * b
-        ny = oy * a + target_dir[1] * b
-        nz = oz * a + target_dir[2] * b
-        n = math.sqrt(nx * nx + ny * ny + nz * nz)
-        if n < 1e-6:
-            return False
-        wo.set_orientation(nx / n, ny / n, nz / n)
-        return False
+        dot = (ox * dx + oy * dy + oz * dz) / length
+        return dot >= math.cos(self._AIM_ON_TARGET)
 
     def _grenade_velocity_toward(self, target) -> tuple:
         """Compute a modest throw velocity aimed at the target."""
